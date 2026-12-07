@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server'
 import { saveQuizResult, supabase } from '@/lib/supabase'
 import nodemailer from 'nodemailer'
 import { generateResultsPDF } from '@/lib/generate-pdf'
+import { scoreWord } from '@/lib/scoring'
+import { summarizeDeliveryError } from '@/lib/delivery-error'
+import { sendOwnerAlert } from '@/lib/owner-alert'
 
 const transporter = nodemailer.createTransport({
   service: 'gmail',
@@ -43,7 +46,7 @@ export async function POST(req: NextRequest) {
       bonusAnswer: bonusAnswer ?? '',
     })
 
-    const scoreText = score >= 85 ? 'ausgezeichnet' : score >= 70 ? 'gut' : score >= 50 ? 'verbesserungsfähig' : 'kritisch'
+    const scoreText = scoreWord(score)
 
     await transporter.sendMail({
       from: `"Haus Momster" <${process.env.GMAIL_USER}>`,
@@ -108,7 +111,15 @@ export async function POST(req: NextRequest) {
     })
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
-    console.error('PDF/email error for', email, ':', msg)
+    const summary = summarizeDeliveryError(msg)
+    console.error('PDF/email error for', email, ':', summary)
+    await sendOwnerAlert(
+      `⚠️ Grundriss-Check: Ergebnis-E-Mail nicht zugestellt`,
+      `Die Ergebnis-Mail an ${email} konnte nicht gesendet werden.\n\n` +
+        `Ursache: ${summary}\n\n` +
+        `Sofern der Check gespeichert wurde, kannst du die Mail erneut senden über:\n` +
+        `/api/resend-result-email?secret=...&email=${email}`
+    )
   }
 
   return NextResponse.json({ ok: true })

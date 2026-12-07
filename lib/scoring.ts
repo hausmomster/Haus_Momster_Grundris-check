@@ -84,6 +84,14 @@ const LABELS: Array<{
   },
 ]
 
+// Wording used in result emails. Matches the on-screen tier labels.
+export function scoreWord(score: number): string {
+  if (score >= 85) return 'ausgezeichnet'
+  if (score >= 70) return 'gut'
+  if (score >= 50) return 'verbesserungswürdig'
+  return 'kritisch'
+}
+
 export function computeScore(
   answers: Answers,
   lang: Lang,

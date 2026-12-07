@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import crypto from 'crypto'
 import nodemailer from 'nodemailer'
 import { supabase } from '@/lib/supabase'
+import { summarizeDeliveryError } from '@/lib/delivery-error'
+import { sendOwnerAlert } from '@/lib/owner-alert'
 
 const transporter = nodemailer.createTransport({
   service: 'gmail',
@@ -11,85 +13,43 @@ const transporter = nodemailer.createTransport({
   },
 })
 
+type ShopifyOrder = {
+  id?: string | number
+  name?: string
+  email?: string
+  contact_email?: string
+  customer?: { email?: string | null } | null
+}
+
 function verifyShopifyWebhook(body: string, hmac: string): boolean {
   const secret = process.env.SHOPIFY_WEBHOOK_SECRET!
   const digest = crypto.createHmac('sha256', secret).update(body, 'utf8').digest('base64')
-  return crypto.timingSafeEqual(Buffer.from(digest), Buffer.from(hmac))
+  const digestBuf = Buffer.from(digest)
+  const hmacBuf = Buffer.from(hmac)
+  if (digestBuf.length !== hmacBuf.length) return false
+  return crypto.timingSafeEqual(digestBuf, hmacBuf)
 }
 
-// Notify the shop owner when an order can't be turned into an access email,
-// so it can be fixed via /api/resend-access-email instead of going unnoticed.
-async function sendAlertEmail(subject: string, text: string) {
-  const alertTo = process.env.ALERT_EMAIL || process.env.GMAIL_USER
-  if (!alertTo) return
-
-  try {
-    await transporter.sendMail({
-      from: `"Haus Momster Alerts" <${process.env.GMAIL_USER}>`,
-      to: alertTo,
-      subject,
-      text,
-    })
-  } catch (err) {
-    console.error('Failed to send alert email:', err instanceof Error ? err.message : String(err))
-  }
+function orderLabel(order: ShopifyOrder): string {
+  const id = String(order.id ?? '')
+  const name = typeof order.name === 'string' ? order.name.trim() : ''
+  if (name && name !== id) return `${name} (id ${id})`
+  return id
 }
 
-export async function POST(req: NextRequest) {
-  const rawBody = await req.text()
-  const hmac = req.headers.get('x-shopify-hmac-sha256') ?? ''
+function customerEmail(order: ShopifyOrder): string {
+  return order.email || order.contact_email || order.customer?.email || ''
+}
 
-  if (!verifyShopifyWebhook(rawBody, hmac)) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
-
-  const order = JSON.parse(rawBody)
-  const email: string = order.email ?? order.contact_email ?? ''
-  const orderId: string = String(order.id)
-
-  // Idempotency: skip if an unused or active token already exists for this order
-  const { data: existing } = await supabase
-    .from('access_tokens')
-    .select('token')
-    .eq('order_id', orderId)
-    .in('status', ['unused', 'active'])
-    .maybeSingle()
-
-  if (existing) {
-    return NextResponse.json({ ok: true })
-  }
-
-  // Generate a one-time access token
-  const token = crypto.randomUUID()
-
-  const { error } = await supabase.from('access_tokens').insert({
-    token,
-    order_id: orderId,
-    email,
-    status: 'unused',
-  })
-
-  if (error) {
-    console.error('Supabase insert error:', error)
-    await sendAlertEmail(
-      `⚠️ Grundriss-Check: Token-Erstellung fehlgeschlagen (Order ${orderId})`,
-      `Für die Bestellung ${orderId} (${email}) konnte kein Zugangstoken in der Datenbank gespeichert werden.\n\n` +
-        `Fehler: ${error.message}\n\n` +
-        `Die Kundin/der Kunde hat KEINE E-Mail erhalten. Sobald die Datenbank wieder erreichbar ist, kannst du das Token nachträglich erstellen über:\n` +
-        `/api/resend-access-email?secret=...&email=${email}&order_id=${orderId}`
-    )
-    return NextResponse.json({ error: 'DB error' }, { status: 500 })
-  }
-
+async function sendAccessEmail(to: string, token: string) {
   const appUrl = (process.env.NEXT_PUBLIC_APP_URL ?? '').replace(/\/$/, '')
   const toolUrl = `${appUrl}/tool?token=${token}`
 
-  try {
-    await transporter.sendMail({
-      from: `"Haus Momster" <${process.env.GMAIL_USER}>`,
-      to: email,
-      subject: 'Dein Grundriss-Check ist bereit ✓',
-      html: `
+  await transporter.sendMail({
+    from: `"Haus Momster" <${process.env.GMAIL_USER}>`,
+    to,
+    subject: 'Dein Grundriss-Check ist bereit ✓',
+    html: `
         <div style="font-family: Georgia, serif; max-width: 560px; margin: 0 auto; color: #2C2C2C;">
           <h1 style="font-size: 28px; font-weight: 400; margin-bottom: 8px;">
             Dein Grundriss-Check
@@ -121,17 +81,113 @@ export async function POST(req: NextRequest) {
           </p>
         </div>
       `,
-    })
+  })
+}
+
+export async function POST(req: NextRequest) {
+  const rawBody = await req.text()
+  const hmac = req.headers.get('x-shopify-hmac-sha256') ?? ''
+
+  if (!verifyShopifyWebhook(rawBody, hmac)) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  }
+
+  const order = JSON.parse(rawBody) as ShopifyOrder
+  const email = customerEmail(order)
+  const orderId = String(order.id ?? '')
+  const label = orderLabel(order)
+
+  if (!email) {
+    await sendOwnerAlert(
+      `⚠️ Grundriss-Check: Bestellung ohne E-Mail (${label})`,
+      `Shopify-Bestellung ${label} hat keine E-Mail-Adresse (weder email, contact_email noch customer.email).\n\n` +
+        `Es wurde kein Zugangstoken angelegt. Shopify wiederholt den Webhook.`
+    )
+    return NextResponse.json({ error: 'Missing email' }, { status: 500 })
+  }
+
+  // Idempotency: one unused/active token per order. If it is still unused, the
+  // access mail may never have left (the previous attempt saved the row, then
+  // SMTP failed, or the function died before send). Send the same link again.
+  // An active token means the customer already opened it — do not mail again.
+  const { data: existing, error: lookupError } = await supabase
+    .from('access_tokens')
+    .select('token, status')
+    .eq('order_id', orderId)
+    .in('status', ['unused', 'active'])
+    .maybeSingle()
+
+  if (lookupError) {
+    const summary = summarizeDeliveryError(lookupError.message)
+    console.error('Supabase lookup error:', summary)
+    await sendOwnerAlert(
+      `⚠️ Grundriss-Check: Datenbank nicht erreichbar (${label})`,
+      `Für die Bestellung ${label} (${email}) konnte nicht geprüft werden, ob schon ein Zugangstoken existiert.\n\n` +
+        `Ursache: ${summary}\n\n` +
+        `Es wurde nichts gespeichert und keine Zugangs-Mail verschickt. Shopify wiederholt den Webhook. ` +
+        `Bitte den Ordner „Gesendet“ prüfen, bevor du der Kundin schreibst, dass kein Link existiert.`
+    )
+    return NextResponse.json({ error: 'DB error' }, { status: 500 })
+  }
+
+  if (existing) {
+    if (existing.status === 'unused') {
+      try {
+        await sendAccessEmail(email, existing.token)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        console.error('Shopify webhook resend error for order', orderId, ':', summarizeDeliveryError(msg))
+        await sendOwnerAlert(
+          `⚠️ Grundriss-Check: Zugangs-E-Mail nicht zugestellt (${label})`,
+          `Für Bestellung ${label} (${email}) liegt bereits ein unbenutztes Zugangstoken, aber der Versand ist erneut fehlgeschlagen.\n\n` +
+            `Ursache: ${summarizeDeliveryError(msg)}\n\n` +
+            `Shopify wiederholt den Webhook. Solange der Token unbenutzt ist, wird derselbe Link noch einmal geschickt.\n\n` +
+            `Manuell:\n/api/resend-access-email?secret=...&email=${email}`
+        )
+        return NextResponse.json({ error: 'Email error' }, { status: 500 })
+      }
+    }
+    return NextResponse.json({ ok: true })
+  }
+
+  const token = crypto.randomUUID()
+
+  const { error } = await supabase.from('access_tokens').insert({
+    token,
+    order_id: orderId,
+    email,
+    status: 'unused',
+  })
+
+  if (error) {
+    const summary = summarizeDeliveryError(error.message)
+    console.error('Supabase insert error:', summary)
+    await sendOwnerAlert(
+      `⚠️ Grundriss-Check: Token-Erstellung fehlgeschlagen (${label})`,
+      `Für die Bestellung ${label} (${email}) konnte kein Zugangstoken gespeichert werden.\n\n` +
+        `Ursache: ${summary}\n\n` +
+        `Die Kundin hat bei diesem Versuch keine E-Mail bekommen. Shopify wiederholt den Webhook automatisch. ` +
+        `Ein späterer Versuch kann die Mail trotzdem schicken — bitte den Ordner „Gesendet“ prüfen, bevor du der Kundin schreibst, dass kein Link existiert.\n\n` +
+        `Falls nach einigen Stunden nichts im Ordner „Gesendet“ liegt:\n` +
+        `/api/resend-access-email?secret=...&email=${email}&order_id=${orderId}`
+    )
+    return NextResponse.json({ error: 'DB error' }, { status: 500 })
+  }
+
+  try {
+    await sendAccessEmail(email, token)
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
-    console.error('Shopify webhook email error for order', orderId, ':', msg)
-    await sendAlertEmail(
-      `⚠️ Grundriss-Check: Zugangs-E-Mail nicht zugestellt (Order ${orderId})`,
-      `Das Zugangstoken für Bestellung ${orderId} (${email}) wurde gespeichert, aber der Versand der E-Mail ist fehlgeschlagen.\n\n` +
-        `Fehler: ${msg}\n\n` +
-        `Du kannst die E-Mail erneut senden über:\n` +
-        `/api/resend-access-email?secret=...&email=${email}`
+    console.error('Shopify webhook email error for order', orderId, ':', summarizeDeliveryError(msg))
+    await sendOwnerAlert(
+      `⚠️ Grundriss-Check: Zugangs-E-Mail nicht zugestellt (${label})`,
+      `Das Zugangstoken für Bestellung ${label} (${email}) wurde gespeichert, aber der Versand der E-Mail ist fehlgeschlagen.\n\n` +
+        `Ursache: ${summarizeDeliveryError(msg)}\n\n` +
+        `Shopify wiederholt den Webhook. Solange der Token unbenutzt ist, wird derselbe Link noch einmal geschickt.\n\n` +
+        `Manuell:\n/api/resend-access-email?secret=...&email=${email}`
     )
+    // 500 so Shopify retries. The token is already stored; the retry sends the same link.
+    return NextResponse.json({ error: 'Email error' }, { status: 500 })
   }
 
   return NextResponse.json({ ok: true })
