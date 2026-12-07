@@ -29,6 +29,9 @@ vi.mock('@/lib/supabase', () => ({
 import { POST } from '../app/api/save-result/route'
 import { NextRequest } from 'next/server'
 
+process.env.GMAIL_USER = 'shop@example.com'
+process.env.ALERT_EMAIL = 'owner@example.com'
+
 function makeRequest(body: object): NextRequest {
   return new NextRequest('http://localhost/api/save-result', {
     method: 'POST',
@@ -54,6 +57,8 @@ const VALID_BODY = {
 describe('POST /api/save-result', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    process.env.GMAIL_USER = 'shop@example.com'
+    process.env.ALERT_EMAIL = 'owner@example.com'
     mockSendMail.mockResolvedValue({ messageId: 'test-id' })
   })
 
@@ -133,11 +138,27 @@ describe('POST /api/save-result', () => {
     expect(mockSendMail).toHaveBeenCalledOnce()
   })
 
-  it('still returns ok:true even if sendMail throws', async () => {
+  it('still returns ok:true even if sendMail throws, and alerts the shop owner', async () => {
     mockSupabaseSelect.mockResolvedValueOnce({ data: { email: 'test@example.com' } })
-    mockSendMail.mockRejectedValueOnce(new Error('SMTP connection refused'))
+    mockSendMail
+      .mockRejectedValueOnce(new Error('SMTP connection refused'))
+      .mockResolvedValueOnce({ messageId: 'alert-id' })
     const res = await POST(makeRequest(VALID_BODY))
     const json = await res.json()
     expect(json.ok).toBe(true)
+    expect(mockSendMail).toHaveBeenCalledTimes(2)
+    const alert = (mockSendMail as Mock).mock.calls[1][0]
+    expect(alert.to).toBe('owner@example.com')
+    expect(alert.subject).toContain('Ergebnis-E-Mail')
+    expect(alert.text).toContain('test@example.com')
+    expect(alert.text).toContain('SMTP connection refused')
+  })
+
+  it('uses the on-screen label wording for a mid-range score', async () => {
+    mockSupabaseSelect.mockResolvedValueOnce({ data: { email: 'test@example.com' } })
+    await POST(makeRequest({ ...VALID_BODY, score: 65 }))
+    const call = (mockSendMail as Mock).mock.calls[0][0]
+    expect(call.html).toContain('verbesserungswürdig')
+    expect(call.html).not.toContain('verbesserungsfähig')
   })
 })

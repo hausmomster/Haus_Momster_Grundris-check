@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import nodemailer from 'nodemailer'
 import { supabase } from '@/lib/supabase'
 import { generateResultsPDF } from '@/lib/generate-pdf'
+import { scoreWord } from '@/lib/scoring'
 
 const transporter = nodemailer.createTransport({
   service: 'gmail',
@@ -41,10 +42,7 @@ export async function GET(req: NextRequest) {
     score >= 70 ? '#7A9E7E' :
     score >= 50 ? '#C4973D' : '#C4533D'
 
-  const scoreText =
-    score >= 85 ? 'ausgezeichnet' :
-    score >= 70 ? 'gut' :
-    score >= 50 ? 'verbesserungswürdig' : 'kritisch'
+  const scoreText = scoreWord(score)
 
   const headline =
     score >= 85 ? 'Dein Grundriss ist ausgezeichnet geplant – du hast vieles richtig gemacht.' :
